@@ -5,9 +5,9 @@ different words. This service returns a saved answer when a new question
 **means** the same as an earlier one, and calls the LLM only when it doesn't.
 
 ```
-question -> embedding -> similar saved question? -- yes --> saved answer
-                                   |
-                                   no --> call LLM -> save -> answer
+question -> embedding -> same meaning as a saved one? -- yes --> saved answer
+                                     |
+                                     no --> call LLM -> save -> answer
 ```
 
 ## Design
@@ -16,13 +16,21 @@ question -> embedding -> similar saved question? -- yes --> saved answer
 |---|---|---|
 | Embedder | `embedder.py` | Turns text into a 384-number vector with `bge-small-en-v1.5`, locally on the CPU |
 | Cache | `cache.py` | Cosine similarity search over a NumPy matrix, with LRU eviction and TTL expiry |
+| Verifier | `verifier.py` | Logistic regression trained on 12,000 labelled question pairs; decides which similar questions really match |
 | Guard | `guard.py` | Rejects matches that differ in a number, a negation or an opposite word |
 | API | `api.py` | FastAPI endpoints: `POST /ask`, `GET /stats`, `DELETE /cache` |
 | LLM | `llm.py` | Any server with an OpenAI-style `/chat/completions` endpoint, or demo mode |
 
-**Why a guard?** "How do I enable 2FA?" and "How do I disable 2FA?" score 0.912,
-higher than "How do I reset my password?" and "I forgot my password, what should
-I do?" at 0.902. No threshold can separate these two pairs.
+**Why not just a similarity threshold?** "How do I enable 2FA?" and "How do I
+disable 2FA?" score 0.912, higher than "How do I reset my password?" and "I
+forgot my password, what should I do?" at 0.902. So cosine similarity (at least
+0.80) only makes a shortlist. The verifier then scores each candidate from the
+same two embeddings, and the guard rejects clear opposites.
+
+**Why not a ready-made reranker?** `ms-marco-MiniLM-L-6-v2` was tested. At the same
+target precision it found about 5% of duplicates, against 47% for plain cosine
+similarity. It is trained to judge whether a passage answers a query, which is a
+different task from judging whether two questions mean the same.
 
 **Why compare against every entry?** It is exact and simple, and at 10,000
 entries it takes far less time than computing the embedding. An approximate
@@ -46,8 +54,8 @@ export LLM_MODEL=your-model-name
 export LLM_API_KEY=...                        # only for hosted services
 ```
 
-Other settings: `CACHE_THRESHOLD` (0.90), `CACHE_CAPACITY` (10000),
-`CACHE_TTL_SECONDS` (3600).
+Other settings: `CACHE_CAPACITY` (10000), `CACHE_TTL_SECONDS` (3600), and
+`CACHE_VERIFIER=off` to use only a cosine threshold, `CACHE_THRESHOLD` (0.90).
 
 ## Measuring it
 
@@ -56,27 +64,28 @@ export PYTHONPATH=.
 python scripts/try_similarity.py              # example scores
 python scripts/evaluate.py                    # accuracy on Quora Question Pairs
 python scripts/benchmark.py                   # speed
+python scripts/train_verifier.py              # optional: retrain the verifier
 ```
 
-`evaluate.py` picks a threshold on 2,000 pairs and reports on 2,000 different ones.
+`evaluate.py` picks thresholds on 2,000 pairs and reports on 2,000 different ones.
+The verifier is trained on neither, nor on any pair that shares a question with them.
 
 ## Results
 
-Measured on an Intel Core i3-10110U laptop (Ubuntu on WSL2, CPU only).
+**Accuracy** on 2,000 held-out Quora question pairs. Precision is the share of
+matches that were correct; recall is the share of true duplicates that were found.
 
-**Accuracy** on 2,000 Quora question pairs that were not used for tuning.
-Precision is the share of matches that were correct; recall is the share of
-true duplicates that were found.
+| Target precision | Cosine only | Cosine + guard | Verifier + guard |
+|---|---|---|---|
+| 75% | 73.8% / 57.1% | 74.1% / 58.3% | **74.6% / 68.4%** |
+| 80% (default) | 79.6% / 47.0% | 79.0% / 46.7% | **80.0% / 56.2%** |
+| 85% | 81.5% / 33.5% | 81.5% / 37.7% | **83.6% / 46.3%** |
+| 90% | 88.8% / 21.2% | 88.8% / 21.2% | 91.3% / 19.6% |
 
-| Threshold | Precision / recall, no guard | Precision / recall, with guard |
-|---|---|---|
-| 0.80 | 62.1% / 94.0% | 63.5% / 86.9% |
-| 0.85 | 67.5% / 80.9% | 68.6% / 76.0% |
-| 0.90 (default) | 75.2% / 55.9% | 75.6% / 53.8% |
-| 0.95 | 86.1% / 26.4% | 86.0% / 26.3% |
-| 0.975 (tuned for 90% precision) | 92.5% / 13.1% | 92.5% / 13.1% |
+(Each cell is precision / recall.) The verifier finds more duplicates at every
+target except 90%. The threshold saved for the service gives 81.3% / 51.8%.
 
-**Speed** of the two steps in a cache lookup:
+**Speed** on an Intel Core i3-10110U laptop (Ubuntu on WSL2, CPU only):
 
 | Step | Median | 95th percentile |
 |---|---|---|
@@ -87,9 +96,10 @@ true duplicates that were found.
 
 ## Limitations
 
-- Similarity alone makes mistakes: at the default 0.90 threshold, roughly a
-  quarter of the matches in the Quora test are not true duplicates. A higher
-  threshold is safer but finds fewer matches.
+- Matching still makes mistakes: by default, about 1 in 5 matches in the Quora
+  test are not true duplicates. Where a wrong answer is costly, raise the
+  threshold and accept fewer cache hits.
+- It misses some real matches, including the password example above.
 - The guard is a short word list. It fixes clear opposites but changes the Quora
   accuracy very little.
 - Not suitable as is for personal or time-sensitive answers, because every user

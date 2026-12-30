@@ -9,6 +9,9 @@ import numpy as np
 
 from .guard import conflicts
 
+# With a verifier, cosine similarity only builds a shortlist for it to check.
+SHORTLIST = 0.80
+
 
 @dataclass
 class Entry:
@@ -20,7 +23,7 @@ class Entry:
 class Lookup:
     vector: np.ndarray               # reused by put(), so a miss embeds only once
     entry: Optional[Entry] = None    # None means a miss
-    score: float = 0.0               # best similarity seen, even on a miss
+    score: float = 0.0               # cosine similarity of the match, or the best seen on a miss
 
     @property
     def hit(self) -> bool:
@@ -35,6 +38,7 @@ class SemanticCache:
         threshold: float = 0.90,
         ttl_seconds: Optional[float] = None,
         use_guard: bool = True,
+        verifier: Optional[Callable] = None,
         clock: Callable[[], float] = time.monotonic,
     ):
         if capacity < 1:
@@ -48,6 +52,7 @@ class SemanticCache:
         self.threshold = threshold
         self.ttl = ttl_seconds
         self.use_guard = use_guard
+        self.verifier = verifier  # if set, it replaces the fixed cosine threshold
         self.clock = clock
 
         # Row i of the matrix holds the vector for slot i. Free rows are all
@@ -69,8 +74,11 @@ class SemanticCache:
             # For unit vectors, the dot product is the cosine similarity.
             scores = self._vectors @ vector
             best = float(scores.max())
-            candidates = np.flatnonzero(scores >= self.threshold)
-            for slot in candidates[np.argsort(-scores[candidates])]:
+            if self.verifier is None:
+                candidates, rank = np.flatnonzero(scores >= self.threshold), scores
+            else:
+                candidates, rank = self._verified(vector, scores)
+            for slot in candidates[np.argsort(-rank[candidates])]:
                 entry = self._entries[int(slot)]
                 if self.use_guard and conflicts(question, entry.question):
                     continue
@@ -105,6 +113,14 @@ class SemanticCache:
         with self._lock:
             self._remove_expired()
             return len(self._entries)
+
+    def _verified(self, vector: np.ndarray, scores: np.ndarray):
+        """Slots the verifier accepts, and its probability for every slot."""
+        rank = np.zeros(self.capacity)
+        slots = np.flatnonzero(scores >= SHORTLIST)
+        if len(slots):
+            rank[slots] = self.verifier(vector[None, :], self._vectors[slots])
+        return np.flatnonzero(rank >= self.verifier.threshold), rank
 
     def _unit_vector(self, text: str) -> np.ndarray:
         vector = np.asarray(self.embed(text), dtype=np.float32)
